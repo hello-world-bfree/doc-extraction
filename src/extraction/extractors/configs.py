@@ -142,6 +142,8 @@ class EpubExtractorConfig(BaseExtractorConfig):
         detect_front_matter: Enable front/back matter detection (dedications, glossaries, indexes, etc.)
         filter_front_matter: Hard filter detected front/back matter (requires detect_front_matter=True)
         detect_references: Enable end-of-chapter reference/citation block detection
+        extract_tables: Recover text in tables. Code listings marked up as tables become code, in place;
+            any other table that would lose cell text becomes its own chunk (content_type "table").
     """
 
     toc_hierarchy_level: int = 1
@@ -156,6 +158,7 @@ class EpubExtractorConfig(BaseExtractorConfig):
     detect_front_matter: bool = False
     filter_front_matter: bool = False
     detect_references: bool = False
+    extract_tables: bool = False
 
     def __post_init__(self):
         super().__post_init__()

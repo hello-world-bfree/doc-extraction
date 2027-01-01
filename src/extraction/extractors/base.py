@@ -327,6 +327,7 @@ class BaseExtractor(ABC):
         self.__unit_report = report
         for unit in units:
             unit.pop("source_classes", None)
+            unit.pop("from_table", None)
 
         processed_chunks = strategy.apply(units, chunk_config)
 

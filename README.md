@@ -89,6 +89,16 @@ extract doc.epub --filter-tiny-chunks conservative  # default
 extract doc.epub --filter-tiny-chunks aggressive
 ```
 
+**Table extraction** (EPUB, off by default) recovers text that table cells would otherwise lose:
+
+```python
+from extraction.extractors.configs import EpubExtractorConfig
+
+EpubExtractorConfig(extract_tables=True)
+```
+
+Code listings marked up as tables (`processedcode` or `codeline` classes, as Pragmatic Bookshelf uses) become code, in place. Any other table that holds 10 words or more and would lose cell text becomes its own chunk with `content_type: "table"`: caption, then one line per row, split between rows at 400 words. Its `paragraph_id` is that of the paragraph before it, so it is not unique; the `paragraph_id` and text of other chunks change only in books with code-listing tables.
+
 **Front/back matter detection** (EPUB) flags or removes dedications, endorsements, glossaries, and appendices:
 
 ```bash

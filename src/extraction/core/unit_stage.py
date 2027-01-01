@@ -140,7 +140,8 @@ def run_unit_stage(
         from .noise_filter import NoiseFilter
         kept = []
         for unit in units:
-            if NoiseFilter.has_low_semantic_value(unit):
+            # The noise rules describe index and copyright pages; numeric REPL sessions match them too.
+            if not unit.get('from_table') and NoiseFilter.has_low_semantic_value(unit):
                 report['dropped'].append(_entry(unit, 'noise'))
             else:
                 kept.append(unit)

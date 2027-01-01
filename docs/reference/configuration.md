@@ -107,6 +107,7 @@ Configuration for EPUB extraction.
 | `detect_front_matter` | `bool` | `False` | Enable front/back matter detection (dedications, glossaries, indexes, etc.). |
 | `filter_front_matter` | `bool` | `False` | Hard filter detected front/back matter. Requires `detect_front_matter=True`. |
 | `detect_references` | `bool` | `False` | Enable end-of-chapter reference/citation block detection. |
+| `extract_tables` | `bool` | `False` | Recover text in tables: code listings become code in place, other tables that would lose cell text become their own chunks (`content_type` `"table"`). |
 
 ### Validation Rules
 

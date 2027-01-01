@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import ebooklib
-from bs4 import BeautifulSoup, NavigableString
+from bs4 import BeautifulSoup, NavigableString, Tag
 from ebooklib import epub
 
 from .base import BaseExtractor
@@ -32,13 +32,15 @@ from ..core.chunking import (
     is_heading_tag,
     split_sentences,
 )
+from ..core.noise_filter import NoiseFilter
+from ..core.strategies import drop_skippable_sections
 from ..core.extraction import (
     extract_cross_references,
     extract_dates,
     extract_scripture_references,
 )
 from ..core.identifiers import sha1, stable_id
-from ..core.models import Metadata
+from ..core.models import Chunk, Metadata
 from ..core.text import (
     MONTHS,
     clean_text,
@@ -53,6 +55,12 @@ from ..core.text import (
 PARSER_VERSION = "2.0.0-refactored"
 MD_SCHEMA_VERSION = "2026-03-21"
 FOOTNOTE_MAX = 999  # cap to reduce false positives
+
+_TABLE_MIN_WORDS = 10
+# Leaves room under the usual 500-word chunk maximum for one long row.
+_TABLE_MAX_WORDS = 400
+_TABLE_LABEL_RE = re.compile(r"^Table\s+[A-Z]?[\dIVX]", re.I)
+_CAPTION_MAX_WORDS = 40
 
 LOGGER = logging.getLogger("epub_parser")
 
@@ -443,6 +451,8 @@ class EpubExtractor(BaseExtractor):
         self.filter_tiny_chunks = self.config.filter_tiny_chunks
         # Options: "off", "conservative", "standard", "aggressive"
         # Default: "conservative" (removes index/TOC/punctuation/figure labels - 47.6% reduction)
+
+        self._table_units: List[Dict[str, Any]] = []
 
         # Current hierarchy state
         self.current_hierarchy = {f"level_{i}": "" for i in range(1, 7)}
@@ -1033,13 +1043,14 @@ class EpubExtractor(BaseExtractor):
         "span", "a", "em", "strong", "i", "b", "u", "s", "sup", "sub", "small", "big",
         "font", "cite", "abbr", "code", "q", "mark", "td", "th",
     })
+    _INLINE_RUN = _FALLBACK_INLINE - {"td", "th"}
 
-    def _fallback_text_groups(self, body) -> List[Tuple[str, str]]:
+    def _fallback_text_groups(self, body) -> List[Tuple[str, str, List[Any]]]:
         """Group each text node under its nearest non-inline ancestor, so every text node is emitted once.
 
         Table cells count as inline, so a row's cells stay together.
         """
-        groups: "OrderedDict[int, Tuple[str, List[str]]]" = OrderedDict()
+        groups: "OrderedDict[int, Tuple[str, List[Any]]]" = OrderedDict()
         for s in body.find_all(string=True):
             if type(s) is not NavigableString:
                 continue
@@ -1048,8 +1059,124 @@ class EpubExtractor(BaseExtractor):
                 continue
             while owner is not body and (owner.name or "").lower() in self._FALLBACK_INLINE:
                 owner = owner.parent
-            groups.setdefault(id(owner), ((owner.name or "node").lower(), []))[1].append(str(s))
-        return [(tag, clean_text(" ".join(parts))) for tag, parts in groups.values()]
+            groups.setdefault(id(owner), ((owner.name or "node").lower(), []))[1].append(s)
+        return [(tag, clean_text(" ".join(map(str, nodes))), nodes) for tag, nodes in groups.values()]
+
+    def _inline_code_tables(self, soup: BeautifulSoup) -> None:
+        """Replace each table that holds a code listing with a <pre>, one line per row.
+
+        Pragmatic Bookshelf marks listings up this way: a `codeinfo` cell for the line number, then a
+        `codeline` cell for the code.
+        """
+        parents = {}
+        for table in soup.find_all("table"):
+            def owned(names):
+                return [el for el in table.find_all(names) if el.find_parent("table") is table]
+
+            def code_cells(cells):
+                return [c for c in cells if "codeline" in self._class_tokens(c)]
+
+            if "processedcode" not in self._class_tokens(table) and not code_cells(owned(["td", "th"])):
+                continue
+
+            lines = []
+            for row in owned("tr"):
+                cells = [c for c in row.find_all(["td", "th"]) if c.find_parent("tr") is row]
+                cells = code_cells(cells) or [c for c in cells if "codeinfo" not in self._class_tokens(c)]
+                line = clean_code_text("".join(c.get_text() for c in cells))
+                lines.append(re.sub(r"\s*[\r\n]+\s*", " ", line).rstrip())
+            code = "\n".join(lines).strip("\n")
+            if not code:
+                continue
+
+            pre = soup.new_tag("pre", attrs={"data-from-table": "true"})
+            pre.string = code
+            for attr in ("id", "class"):
+                if table.get(attr):
+                    pre[attr] = table[attr]
+            table.replace_with(pre)
+            parents[id(pre.parent)] = pre.parent
+
+        # An element holding a block yields only its blocks, so text beside the new <pre> would be lost.
+        for parent in parents.values():
+            run: List[Any] = []
+            for child in [*parent.children, None]:
+                if type(child) is NavigableString or getattr(child, "name", None) in self._INLINE_RUN:
+                    run.append(child)
+                    continue
+                if "".join(n.get_text() for n in run).strip():
+                    wrapper = soup.new_tag("p")
+                    run[0].insert_before(wrapper)
+                    for node in run:
+                        wrapper.append(node.extract())
+                run = []
+
+    @staticmethod
+    def _loses_cell_text(table, settled: set) -> bool:
+        return any(
+            id(s) not in settled and clean_text(str(s)) and s.find_parent(["td", "th"])
+            for s in table.find_all(string=True)
+        )
+
+    @staticmethod
+    def _table_text(el) -> str:
+        """Text of a cell or caption on one line, without the text of tables nested in it."""
+        owner = el.find_parent("table")
+        parts: List[str] = []
+        for node in el.descendants:
+            if node.find_parent("table") is not owner:
+                continue
+            if isinstance(node, Tag):
+                if node.name in {"p", "div", "li", "pre", "table"}:
+                    parts.append(" ")
+            elif type(node) is NavigableString:
+                parts.append(str(node))
+        return clean_text("".join(parts))
+
+    def _table_caption(self, table) -> str:
+        caption = table.find("caption")
+        if caption is not None and caption.find_parent("table") is table:
+            return self._table_text(caption)
+        before = table.find_previous(["p", "div", "figcaption", "h3", "h4", "h5", "h6", "td"])
+        if before is None or before.name == "td" or any(p is before for p in table.parents):
+            return ""
+        text = clean_text(before.get_text())
+        if _TABLE_LABEL_RE.match(text) and estimate_word_count(text) <= _CAPTION_MAX_WORDS:
+            return text
+        return ""
+
+    def _table_passages(self, table) -> List[List[str]]:
+        """Render a table as passages of lines: caption, header rows, then whole data rows."""
+        caption = self._table_caption(table)
+        header: List[str] = []
+        rows: List[str] = []
+        words = estimate_word_count(caption)
+        for tr in table.find_all("tr"):
+            cells = [c for c in tr.find_all(["td", "th"]) if c.find_parent("tr") is tr]
+            texts = [self._table_text(c) for c in cells]
+            if not any(texts):
+                continue
+            words += sum(estimate_word_count(t) for t in texts)
+            is_header = tr.find_parent(["thead", "table"]).name == "thead" or all(c.name == "th" for c in cells)
+            (header if is_header and not rows else rows).append(" | ".join(texts))
+        if words < _TABLE_MIN_WORDS:
+            return []
+
+        top = [caption] if caption else []
+        if not rows:
+            header, rows = [], header
+        top += header
+        top_words = sum(map(estimate_word_count, top))
+        passages: List[List[str]] = []
+        size = 0
+        for row in rows:
+            row_words = estimate_word_count(row)
+            if not passages or size + row_words > _TABLE_MAX_WORDS:
+                passages.append(list(top))
+                size = top_words
+            passages[-1].append(row)
+            size += row_words
+        return passages
 
     def _process_document(
         self, item, order_idx: int, global_para_id: int
@@ -1063,7 +1190,8 @@ class EpubExtractor(BaseExtractor):
                 # EPUB content is XHTML (XML), use lxml-xml parser
                 # The XML builder has no whitespace-preserving tags, so code indentation held in
                 # whitespace-only nodes between highlighting spans collapses to "\n" or " ".
-                soup = BeautifulSoup(raw_html, "lxml-xml", preserve_whitespace_tags={"pre", "textarea"})
+                preserve = {"pre", "textarea"} | ({"td"} if self.config.extract_tables else set())
+                soup = BeautifulSoup(raw_html, "lxml-xml", preserve_whitespace_tags=preserve)
             except Exception:
                 try:
                     # Fallback to HTML parser if XML parsing fails
@@ -1079,6 +1207,8 @@ class EpubExtractor(BaseExtractor):
                         LOGGER.debug("Falling back to html.parser for %s", href)
                         soup = BeautifulSoup(raw_html, "html.parser")
             self._sanitize_dom(soup)
+            if self.config.extract_tables:
+                self._inline_code_tables(soup)
         except Exception as e:
             LOGGER.warning("Failed to parse HTML in %s: %s", href, e)
             return href, global_para_id, ""
@@ -1115,14 +1245,44 @@ class EpubExtractor(BaseExtractor):
                 f"level_{i}": self.current_hierarchy[f"level_{i}"] for i in range(1, 7)
             }
 
-        def flush_paragraph(text: str, source_tag: str, classes: Optional[List[str]] = None) -> None:
+        def build_unit(
+            text: str, sents: List[str], source_tag: str, para_id: int, h: Dict[str, str], key: str
+        ) -> Dict[str, Any]:
+            return {
+                "stable_id": stable_id(href, str(order_idx), key, text[:80]),
+                "paragraph_id": para_id,
+                "text": text,
+                "hierarchy": h,
+                "chapter_href": href,
+                "source_order": order_idx,
+                "source_tag": source_tag,
+                "text_length": len(text),
+                "word_count": estimate_word_count(text),
+                "cross_references": extract_cross_references(text),
+                "scripture_references": extract_scripture_references(text),
+                "dates_mentioned": extract_dates(text),
+                "heading_path": heading_path(h),
+                "hierarchy_depth": hierarchy_depth(h),
+                "doc_stable_id": self.provenance.doc_id,
+                "sentence_count": len(sents),
+                "sentences": sents,
+                "normalized_text": text.lower(),
+                "content_type": {"pre": "code", "code": "code", "li": "list", "table": "table"}.get(
+                    source_tag, "prose"
+                ),
+            }
+
+        def flush_paragraph(
+            text: str, source_tag: str, classes: Optional[List[str]] = None, from_table: bool = False
+        ) -> bool:
+            """Add a paragraph unit; False when its text will not reach the chunks."""
             nonlocal global_para_id
             if source_tag == "pre":
                 text = clean_code_text(text)
             else:
                 text = clean_text(text)
             if not text or (source_tag != "pre" and estimate_word_count(text) < self.min_paragraph_words):
-                return
+                return False
 
             h = h_snapshot()
 
@@ -1143,38 +1303,9 @@ class EpubExtractor(BaseExtractor):
                             footnote_all.append(n)
 
             global_para_id += 1
-            chunk = {
-                "stable_id": stable_id(
-                    href, str(order_idx), str(global_para_id), text[:80]
-                ),
-                "paragraph_id": global_para_id,
-                "text": text,
-                "hierarchy": h,
-                "chapter_href": href,
-                "source_order": order_idx,
-                "source_tag": source_tag,
-                "text_length": len(text),
-                "word_count": estimate_word_count(text),
-                "cross_references": extract_cross_references(text),
-                "scripture_references": extract_scripture_references(text),
-                "dates_mentioned": extract_dates(text),
-                "heading_path": heading_path(h),
-                "hierarchy_depth": hierarchy_depth(h),
-                "doc_stable_id": self.provenance.doc_id,
-            }
+            chunk = build_unit(text, sents, source_tag, global_para_id, h, str(global_para_id))
             if classes:
                 chunk["source_classes"] = classes
-            # Attach sentences and normalized text
-            chunk["sentence_count"] = len(sents)
-            chunk["sentences"] = sents
-            chunk["normalized_text"] = chunk["text"].lower()
-
-            if source_tag in ("pre", "code"):
-                chunk["content_type"] = "code"
-            elif source_tag == "li":
-                chunk["content_type"] = "list"
-            else:
-                chunk["content_type"] = "prose"
 
             # Attach footnote citations (NEW)
             if footnote_all:
@@ -1184,8 +1315,13 @@ class EpubExtractor(BaseExtractor):
                 }
 
             # Apply tiny chunk filter if enabled
-            if not self._should_filter_tiny_chunk(chunk):
-                self._add_raw_chunk(chunk)
+            if from_table:
+                chunk["from_table"] = True
+            elif self._should_filter_tiny_chunk(chunk):
+                return False
+            self._add_raw_chunk(chunk)
+            # The unit stage applies the same test later and would delete a numeric table kept as one paragraph.
+            return from_table or not (self.config.filter_noise and NoiseFilter.has_low_semantic_value(chunk))
 
         body = soup.find("body") or soup
 
@@ -1228,14 +1364,27 @@ class EpubExtractor(BaseExtractor):
         BLOCK_PARENTS = {"p", "li", "blockquote", "pre", "figure"}
         texts_for_doc_hash: List[str] = []
         consumed: set = set()
+        # Text nodes that became a paragraph or heading, or were excluded on purpose.
+        settled: set = set()
+        tables: List[Tuple[Any, int, Dict[str, str]]] = []
+
+        def settle(el) -> None:
+            if self.config.extract_tables:
+                settled.update(id(s) for s in el.find_all(string=True))
 
         def flush_element(el, text: str, source_tag: str) -> None:
             consumed.update(
                 id(d) for d in el.find_all(BLOCK_TAGS) if not is_heading_tag((d.name or "").lower())
             )
-            flush_paragraph(text, source_tag, self._class_tokens(el))
+            if flush_paragraph(text, source_tag, self._class_tokens(el), el.get("data-from-table") is not None):
+                settle(el)
 
-        for el in body.find_all(BLOCK_TAGS, recursive=True):
+        for el in body.find_all(BLOCK_TAGS | ({"table"} if self.config.extract_tables else set())):
+            if el.name == "table":
+                if not el.find_parent("table"):
+                    tables.append((el, global_para_id, h_snapshot()))
+                continue
+
             # Check for TOC anchors to update hierarchy (important for single-file EPUBs)
             check_anchor_hierarchy(el)
 
@@ -1243,6 +1392,7 @@ class EpubExtractor(BaseExtractor):
             if id(el) in consumed:
                 continue
             if is_heading_tag(tag):
+                settle(el)
                 htxt = clean_text(el.get_text())
                 if htxt:
                     raw_lvl = heading_level(tag)
@@ -1257,6 +1407,7 @@ class EpubExtractor(BaseExtractor):
                 continue
 
             if el.get('data-processed-as-heading'):
+                settle(el)
                 continue
 
             # prevent double-chunking: skip inline elements if they live inside a block parent
@@ -1264,6 +1415,7 @@ class EpubExtractor(BaseExtractor):
                 continue
 
             if self._class_denied(el):
+                settle(el)
                 consumed.update(id(d) for d in el.find_all(BLOCK_TAGS))
                 denied_text = clean_text(el.get_text())
                 if denied_text:
@@ -1333,7 +1485,8 @@ class EpubExtractor(BaseExtractor):
                     chunk_words = words[i : i + window]
                     i += window - overlap
                     if len(chunk_words) >= self.min_paragraph_words:
-                        flush_paragraph(" ".join(chunk_words), "fallback_window")
+                        if flush_paragraph(" ".join(chunk_words), "fallback_window"):
+                            settle(soup)
 
         # Check if we extracted any chunks for this document
         # Need to check __raw_chunks since chunks_dict is only populated after parsing
@@ -1344,9 +1497,18 @@ class EpubExtractor(BaseExtractor):
         ]
 
         if not current_doc_chunks:
-            for group_tag, txt in self._fallback_text_groups(body):
+            for group_tag, txt, nodes in self._fallback_text_groups(body):
                 if txt and estimate_word_count(txt) >= max(3, self.min_paragraph_words):
-                    flush_paragraph(txt, f"fallback:{group_tag}")
+                    if flush_paragraph(txt, f"fallback:{group_tag}"):
+                        settled.update(map(id, nodes))
+
+        for table, last_para_id, hierarchy in tables:
+            if self._loses_cell_text(table, settled):
+                for lines in self._table_passages(table):
+                    self._table_units.append(
+                        build_unit("\n".join(lines), lines, "table", last_para_id, hierarchy,
+                                   f"table{len(self._table_units)}")
+                    )
 
         # Optional debug dump (prefixed with file base)
         if self.debug_dump:
@@ -1464,6 +1626,24 @@ class EpubExtractor(BaseExtractor):
             md_schema_version=MD_SCHEMA_VERSION,
         )
 
+    def _insert_table_chunks(self) -> None:
+        """Place table passages after the chunk holding the paragraph before them.
+
+        They bypass the strategy so that merging and paragraph ids are the same with and without them.
+        """
+        if not self._table_units:
+            return
+        paragraphs = [c if isinstance(c, dict) else c.to_dict() for c in self._get_raw_chunks()]
+        kept = {id(u) for u in drop_skippable_sections([*paragraphs, *self._table_units])}
+        pending = [Chunk(**u) for u in self._table_units if id(u) in kept]
+
+        merged: List[Chunk] = []
+        for chunk in self._BaseExtractor__chunks:
+            while pending and pending[0].paragraph_id < chunk.paragraph_id:
+                merged.append(pending.pop(0))
+            merged.append(chunk)
+        self._set_chunks(merged + pending)
+
     def _apply_chunking_strategy(self):
         """
         Apply chunking strategy with EPUB-specific front matter and reference detection.
@@ -1471,8 +1651,7 @@ class EpubExtractor(BaseExtractor):
         Extends base implementation to add front matter and reference detection after noise filtering.
         """
         super()._apply_chunking_strategy()
-
-        from ..core.noise_filter import NoiseFilter
+        self._insert_table_chunks()
 
         if self.config.detect_front_matter or self.config.detect_references:
             total_chunks = len(self._BaseExtractor__chunks)
